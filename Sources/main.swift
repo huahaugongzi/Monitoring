@@ -101,11 +101,150 @@ final class NetSampler {
     /// 各接口上次的累计字节数（ifi_ibytes/ifi_obytes 是 32 位累计值，按接口做模 2^32 差分）
     private var prevCounters: [String: (rx: UInt32, tx: UInt32)] = [:]
     private var prevTime: CFAbsoluteTime?
+    /// nettop 进程级行计数（进程名.pid → 累计字节）。
+    /// nettop 只列出有活动连接的进程：进程行消失/重现时其全部历史累计会
+    /// 进入总和，若按总和差分会把历史流量算进一个采样窗口（瞬时报出天文数字）。
+    /// 因此按进程为键、只差分两次快照都在的进程；新出现进程跳过一轮。
+    private var prevNettopRows: [String: (rx: UInt64, tx: UInt64)] = [:]
+
+    // MARK: 流量统计（按分钟分桶，覆盖 12 小时，重启不丢）
+
+    private static let bucketCount = 720          // 12h × 60min
+    private static let statsKey = "Monitoring.trafficStats"
+    /// 每分钟一桶：绝对分钟数 mod 720 定位；分钟推进时清零途经桶
+    private var buckets: [(rx: UInt64, tx: UInt64)]
+    /// 当前所处的绝对分钟数（CFAbsoluteTime/60 取整；-1 表示未开始）
+    private var minuteCounter: Int64 = -1
+
+    private struct StatsSnapshot: Codable {
+        var minuteCounter: Int64
+        var rx: [UInt64]
+        var tx: [UInt64]
+    }
+
+    private func loadStats() {
+        guard let data = UserDefaults.standard.data(forKey: Self.statsKey),
+              let snap = try? PropertyListDecoder().decode(StatsSnapshot.self, from: data),
+              snap.rx.count == Self.bucketCount, snap.tx.count == Self.bucketCount
+        else { return }
+        for i in 0..<Self.bucketCount {
+            buckets[i] = (snap.rx[i], snap.tx[i])
+        }
+        minuteCounter = snap.minuteCounter
+    }
+
+    /// 分钟推进时清零途经桶并落盘（最多每分钟一次）
+    private func saveStats() {
+        var rx = [UInt64](repeating: 0, count: Self.bucketCount)
+        var tx = [UInt64](repeating: 0, count: Self.bucketCount)
+        for i in 0..<Self.bucketCount { rx[i] = buckets[i].rx; tx[i] = buckets[i].tx }
+        let snap = StatsSnapshot(minuteCounter: minuteCounter, rx: rx, tx: tx)
+        if let data = try? PropertyListEncoder().encode(snap) {
+            UserDefaults.standard.set(data, forKey: Self.statsKey)
+        }
+    }
+
+    /// 把一个采样周期的收发字节计入当前分钟桶
+    private func accumulate(rx: UInt64, tx: UInt64) {
+        let nowMin = Int64(CFAbsoluteTimeGetCurrent() / 60.0)
+        if nowMin != minuteCounter {
+            if minuteCounter >= 0 {
+                // 清零推进途经的桶（含息屏/退出期间错过的分钟；超过 12h 则全清）
+                let start = max(minuteCounter + 1, nowMin - Int64(Self.bucketCount) + 1)
+                if start <= nowMin {
+                    for m in start...nowMin {
+                        buckets[Int(m % Int64(Self.bucketCount))] = (0, 0)
+                    }
+                }
+            }
+            minuteCounter = nowMin
+            saveStats()
+        }
+        buckets[Int(nowMin % Int64(Self.bucketCount))].rx &+= rx
+        buckets[Int(nowMin % Int64(Self.bucketCount))].tx &+= tx
+    }
+
+    /// 近 n 分钟的累计 (下行, 上行) 字节
+    func trafficTotals(minutes n: Int) -> (rx: UInt64, tx: UInt64) {
+        guard minuteCounter >= 0 else { return (0, 0) }
+        let span = min(n, Self.bucketCount)
+        var rx: UInt64 = 0, tx: UInt64 = 0
+        for i in 0..<span {
+            let b = buckets[Int((minuteCounter - Int64(i)) % Int64(Self.bucketCount))]
+            rx &+= b.rx; tx &+= b.tx
+        }
+        return (rx, tx)
+    }
 
     /// 返回 (下行, 上行) 字节/秒
     func sample() -> (rx: Double, tx: Double)? {
+        let now = CFAbsoluteTimeGetCurrent()
+        let (enRx, enTx, tunRx, tunTx, ifaceOk) = interfaceDeltas(now: now)
+        // macOS 26 的 Wi-Fi 通路不更新接口入站计数（en0 Ibytes 恒 0），
+        // 直连时下行只能靠进程级统计（nettop，与 Stats 应用同方案）
+        let top = nettopDeltas(txActivity: enTx &+ tunTx)
+        let topRx = top?.rx ?? 0
+        let topTx = top?.tx ?? 0
+        let pt = prevTime
+        prevTime = now
+        guard let pt, now > pt else { return nil }
+        let dt = now - pt
+        let rx: UInt64
+        let tx: UInt64
+        if ifaceOk {
+            // 每个方向取物理网卡组、隧道组、进程级三者的较大值：
+            // 走代理时同一流量在 utun（明文）+ en（密文）各记一次，取 max 避免翻倍；
+            // 直连时 en 入站缺失、进程级补位；上行 en 正常时三者接近。
+            rx = max(enRx, tunRx, topRx)
+            tx = max(enTx, tunTx, topTx)
+        } else {
+            rx = topRx
+            tx = topTx
+        }
+        accumulate(rx: rx, tx: tx)
+        // 按进程的实时速率（字节/秒，按总量降序，只留有流量的前 10 名）。
+        // nettop 降频跳过的轮次沿用上次结果。
+        if let procs = top?.procs {
+            procLock.lock()
+            _procRates = procs
+                .map { ProcRate(name: $0.name, rx: Double($0.rx) / dt, tx: Double($0.tx) / dt) }
+                .filter { $0.rx + $0.tx > 1024 } // 忽略 <1 KB/s 的
+                .sorted { $0.rx + $0.tx > $1.rx + $1.tx }
+            if _procRates.count > 10 { _procRates.removeSubrange(10...) }
+            procLock.unlock()
+        }
+        return (Double(rx) / dt, Double(tx) / dt)
+    }
+
+    init() {
+        buckets = Array(repeating: (0, 0), count: Self.bucketCount)
+        loadStats()
+    }
+
+    // MARK: 按进程的实时速率
+
+    /// 单个进程的实时收发速率（字节/秒）
+    struct ProcRate {
+        let name: String
+        let rx: Double
+        let tx: Double
+    }
+
+    private var _procRates: [ProcRate] = []
+    private let procLock = NSLock()
+
+    /// 采样线程写、菜单读，加锁取快照
+    var procRates: [ProcRate] {
+        procLock.lock(); defer { procLock.unlock() }
+        return _procRates
+    }
+
+    /// getifaddrs 接口差分
+    private func interfaceDeltas(now: Double) -> (enRx: UInt64, enTx: UInt64,
+                                                  tunRx: UInt64, tunTx: UInt64,
+                                                  ok: Bool) {
         var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        guard getifaddrs(&list) == 0, let first = list else { return (0, 0, 0, 0, false) }
         defer { freeifaddrs(list) }
         var current: [String: (rx: UInt32, tx: UInt32)] = [:]
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
@@ -115,18 +254,12 @@ final class NetSampler {
             guard let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_LINK),
                   let dataPtr = ifa.ifa_data else { continue }
             let name = String(cString: ifa.ifa_name)
-            // en* 为物理网卡；utun*/ipsec* 为 VPN/代理隧道。
-            // macOS 26 的 Wi-Fi 新数据通路（skywalk）不再把入站字节记入传统
-            // if_data 计数器（netstat -ib 的 en0 Ibytes 恒为 0），而走代理时
-            // 真实下行只在 utun 上可见，因此两组都要采。
+            // en* 为物理网卡；utun*/ipsec* 为 VPN/代理隧道，走代理时真实下行只在 utun 可见
             guard name.hasPrefix("en") || name.hasPrefix("utun") || name.hasPrefix("ipsec")
             else { continue }
             let data = dataPtr.assumingMemoryBound(to: if_data.self).pointee
             current[name] = (data.ifi_ibytes, data.ifi_obytes)
         }
-        let now = CFAbsoluteTimeGetCurrent()
-        defer { prevCounters = current; prevTime = now }
-        guard let pt = prevTime, now > pt else { return nil }
         var enRx: UInt64 = 0, enTx: UInt64 = 0
         var tunRx: UInt64 = 0, tunTx: UInt64 = 0
         var hasBaseline = false
@@ -141,12 +274,68 @@ final class NetSampler {
                 tunRx &+= dr; tunTx &+= dt
             }
         }
-        guard hasBaseline else { return nil }
-        let dt = now - pt
-        // 每个方向取物理网卡组与隧道组的较大值：走代理时同一流量会在两层各记
-        // 一次（utun 明文 + en 密文），取 max 避免翻倍；en 的入站计数缺失时
-        // 自动落到 utun 的数值；不开代理时 utun 无流量，回到 en 本身。
-        return (Double(max(enRx, tunRx)) / dt, Double(max(enTx, tunTx)) / dt)
+        prevCounters = current
+        return (enRx, enTx, tunRx, tunTx, hasBaseline)
+    }
+
+    /// nettop 进程级字节差分（约 25ms，含 TCP+UDP，不含回环）。
+    /// 接口计数器直连下行缺失时的补充数据源（Stats 应用同方案）。
+    /// 返回 nil 表示本轮跳过（按需降频，调用方沿用旧值）。
+    private func nettopDeltas(txActivity: UInt64) -> (rx: UInt64, tx: UInt64,
+                                                     procs: [(name: String, rx: UInt64, tx: UInt64)])? {
+        let now = CFAbsoluteTimeGetCurrent()
+        // 按需采样：下载/上传必有 TCP/QUIC ACK 上行，接口出站字节是零成本的活动
+        // 信号。安静（无上行流量）且进程窗口未打开时，30s 才轮询一次 nettop；
+        // 一旦有流量立即恢复每轮，菜单栏速度与流量统计不受影响。
+        if !highFrequency, txActivity < 16_384, now - lastNettopRun < 30.0 {
+            return nil
+        }
+        guard let rows = readNettopRows() else {
+            // 读取失败：清空基线，下轮重建（避免差分跨多轮却除以单轮时长导致高估）
+            prevNettopRows = [:]
+            return (0, 0, [])
+        }
+        var rx: UInt64 = 0, tx: UInt64 = 0
+        var procs: [(name: String, rx: UInt64, tx: UInt64)] = []
+        for (key, cur) in rows {
+            guard let p = prevNettopRows[key] else { continue } // 新出现的进程跳过一轮
+            // 进程累计值变小 = 有连接关闭带走了字节，按 0 处理
+            let dr = cur.rx >= p.rx ? cur.rx - p.rx : 0
+            let dt = cur.tx >= p.tx ? cur.tx - p.tx : 0
+            if dr > 0 || dt > 0 { procs.append((key, dr, dt)) }
+            rx &+= dr; tx &+= dt
+        }
+        prevNettopRows = rows
+        lastNettopRun = now
+        return (rx, tx, procs)
+    }
+
+    /// 联网进程窗口打开时强制每轮采样（列表需要高频数据）
+    var highFrequency = false
+    private var lastNettopRun: CFAbsoluteTime = 0
+
+    private func readNettopRows() -> [String: (rx: UInt64, tx: UInt64)]? {
+        let p = Process()
+        p.launchPath = "/usr/bin/nettop"
+        p.arguments = ["-P", "-L", "1", "-n",
+                       "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        p.launch()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        var rows: [String: (rx: UInt64, tx: UInt64)] = [:]
+        var first = true
+        for line in text.split(separator: "\n") {
+            if first { first = false; continue } // 表头
+            let f = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard f.count >= 3, let r = UInt64(f[1]), let t = UInt64(f[2]) else { continue }
+            rows[String(f[0])] = (r, t)
+        }
+        return rows
     }
 }
 
@@ -310,17 +499,12 @@ func tempString(_ v: Double?) -> String {
     return "\(Int(v.rounded()))°C"
 }
 
+/// 网速显示（小 b：bit/s，单位一律 Mb/s）。入参是字节/秒，×8÷1e6 转 Mb/s。
 func speedString(_ bps: Double?) -> String {
-    guard let bps else { return "-- K/s" }
-    // 宽度有上界：每档 <100 显示一位小数（"99.9"），100–999 取整（"999"），≥1000 进下一档
-    func fmt(_ v: Double, _ unit: String) -> String {
-        v < 100 ? String(format: "%.1f %@/s", v, unit) : String(format: "%.0f %@/s", v, unit)
-    }
-    let k = max(0, bps) / 1024.0
-    if k < 1000 { return fmt(k, "K") }
-    let m = k / 1024.0
-    if m < 1000 { return fmt(m, "M") }
-    return fmt(m / 1024.0, "G")
+    guard let bps else { return "-- Mb/s" }
+    // <100 一位小数，≥100 取整，保证宽度上界
+    let mbps = max(0, bps) * 8 / 1_000_000.0
+    return mbps < 100 ? String(format: "%.1f Mb/s", mbps) : String(format: "%.0f Mb/s", mbps)
 }
 
 // MARK: - 菜单栏块视图
@@ -397,16 +581,94 @@ final class StatBlockView: PassthroughView {
     }
 }
 
+/// 正在联网的进程列表视图：表头 + 进程行 + 总计行，纯手绘
+final class ProcListView: NSView {
+    var rates: [NetSampler.ProcRate] = []
+
+    private let nameFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private let rowH: CGFloat = 22
+    private let padX: CGFloat = 14
+
+    override func draw(_ dirtyRect: NSRect) {
+        let w = bounds.width
+        let nameW = w - padX * 2 - 170
+        let dlX = padX + nameW + 10
+        let ulX = dlX + 85
+
+        let headerAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        let rowAttrs: [NSAttributedString.Key: Any] = [
+            .font: nameFont, .foregroundColor: NSColor.labelColor,
+        ]
+        let dimAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+
+        func draw(_ s: String, at x: CGFloat, y: CGFloat, width: CGFloat,
+                  align: NSTextAlignment, attrs: [NSAttributedString.Key: Any]) {
+            let a = NSAttributedString(string: s, attributes: attrs)
+            let size = a.size()
+            let dx: CGFloat
+            switch align {
+            case .right: dx = width - size.width
+            case .center: dx = (width - size.width) / 2
+            default: dx = 0
+            }
+            a.draw(at: NSPoint(x: x + dx, y: y))
+        }
+
+        // 表头（视图坐标自下而上，先画底部再向上排行）
+        let rows = rates.count
+        var y = bounds.height - rowH - 4
+        draw("进程", at: padX, y: y + 4, width: nameW, align: .left, attrs: headerAttrs)
+        draw("下行 Mb/s", at: dlX, y: y + 4, width: 80, align: .right, attrs: headerAttrs)
+        draw("上行 Mb/s", at: ulX, y: y + 4, width: 75, align: .right, attrs: headerAttrs)
+        y -= 6
+
+        func mb(_ v: Double) -> String {
+            v >= 100 ? String(format: "%.0f", v) : String(format: "%.1f", v)
+        }
+
+        if rows == 0 {
+            draw("暂无超过 1 KB/s 的进程", at: padX, y: y - rowH,
+                 width: w - padX * 2, align: .left, attrs: dimAttrs)
+            return
+        }
+        for r in rates {
+            y -= rowH
+            if y < 0 { break }
+            draw(r.name, at: padX, y: y, width: nameW, align: .left, attrs: rowAttrs)
+            draw(mb(r.rx * 8 / 1_000_000), at: dlX, y: y, width: 80, align: .right, attrs: rowAttrs)
+            draw(mb(r.tx * 8 / 1_000_000), at: ulX, y: y, width: 75, align: .right, attrs: rowAttrs)
+        }
+        // 底部总计
+        let totalRx = rates.reduce(0) { $0 + $1.rx }
+        let totalTx = rates.reduce(0) { $0 + $1.tx }
+        y -= 10
+        let sep = NSBezierPath()
+        sep.move(to: NSPoint(x: padX, y: y + 12))
+        sep.line(to: NSPoint(x: w - padX, y: y + 12))
+        NSColor.separatorColor.setStroke()
+        sep.lineWidth = 0.5
+        sep.stroke()
+        draw("合计 \(rates.count) 个进程", at: padX, y: y - 12, width: nameW, align: .left, attrs: headerAttrs)
+        draw(mb(totalRx * 8 / 1_000_000), at: dlX, y: y - 12, width: 80, align: .right, attrs: headerAttrs)
+        draw(mb(totalTx * 8 / 1_000_000), at: ulX, y: y - 12, width: 75, align: .right, attrs: headerAttrs)
+    }
+}
+
 /// 上行/下行两行网速块
-final class NetBlockView: PassthroughView {
-    private var up = "↑-- K/s"
-    private var down = "↓-- K/s"
+final class NetBlockView: PassthroughView {    private var up = "↑-- Mb/s"
+    private var down = "↓-- Mb/s"
     let blockWidth: CGFloat
 
     init() {
-        // speedString 最宽输出是 "99.9 X/s" 或 "999 X/s"，取两者较大者定宽
-        blockWidth = ceil(max(UI.measure("↓99.9 K/s", UI.netFont),
-                              UI.measure("↓999 K/s", UI.netFont))) + UI.hPad * 2
+        // speedString 最宽输出是 "99.9 Mb/s"，按此定宽
+        blockWidth = ceil(max(UI.measure("↓99.9 Mb/s", UI.netFont),
+                              UI.measure("↓999 Mb/s", UI.netFont))) + UI.hPad * 2
         super.init(frame: NSRect(x: 0, y: 0, width: blockWidth,
                                  height: NSStatusBar.system.thickness))
     }
@@ -439,100 +701,331 @@ final class NetBlockView: PassthroughView {
     }
 }
 
-// MARK: - 网络测速
+// MARK: - 网络测速（Cloudflare，多并发流，参考专业测速站做法）
 
 final class SpeedTest {
-    enum Phase: String {
-        case ping = "测延迟"
-        case download = "测下行"
-        case upload = "测上行"
-        case done = "完成"
+    enum Phase { case ping, download, upload, done }
+
+    /// 单项最终结果：MB/s
+    struct Throughput { let avg: Double; let peak: Double }
+    struct Final {
+        var cancelled = false          // 是否被用户中途停止
+        var ping: Double?               // ms（取最小值，与测速网站一致）
+        var server: String?
+        var download: Throughput?
+        var upload: Throughput?
+    }
+    /// 实时状态，UI 每次刷新收到一份快照
+    struct Live {
+        var phase = Phase.ping
+        var ping: Double?
+        var server: String?             // 选中的测速服务器名
+        var dlLive: Double?             // MB/s，0.25s 窗口瞬时值
+        var download: Throughput?
+        var ulLive: Double?
+        var upload: Throughput?
+        var overall = 0.0               // 总进度 0~1
     }
 
-    struct Result {
-        var ping: Double?      // ms
-        var download: Double?  // MB/s
-        var upload: Double?    // MB/s
+    private var progress: ((Live) -> Void)?
+    private var completion: ((Final) -> Void)?
+    private var live = Live()
+
+    /// 每个方向持续测速时长 / 并发流数
+    private static let phaseDuration = 10.0
+    private static let dlStreams = 4
+    private static let ulStreams = 3
+    /// 统计稳定期速率时丢弃的 TCP 爬坡时长（对齐专业测速站口径）
+    private static let rampUpSeconds = 1.5
+
+    /// 国内下行候选（延迟低者胜出；开代理时国内域名也走直连）
+    private struct DownEndpoint {
+        let name: String
+        let probe: URL      // HEAD 探测（测延迟 + 选服务器）
+        let file: URL       // 测速大文件（跑完自动补流）
+    }
+    private static let downEndpoints: [DownEndpoint] = [
+        DownEndpoint(name: "腾讯CDN",
+                     probe: URL(string: "https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe")!,
+                     file: URL(string: "https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe")!),
+        DownEndpoint(name: "昆山杜克",
+                     probe: URL(string: "https://speedtest.dukekunshan.edu.cn:8080/speedtest/random1000x1000.jpg")!,
+                     file: URL(string: "https://speedtest.dukekunshan.edu.cn:8080/speedtest/random4000x4000.jpg")!),
+    ]
+    /// 上行端点：昆山杜克大学 Ookla 测速服务器（大陆，HTTPS）
+    private static let uploadURL = URL(string: "https://speedtest.dukekunshan.edu.cn:8080/speedtest/upload.php")!
+
+    /// 取消标志：UI 的「停止」按钮置位；各阶段间隙与吞吐循环内检查
+    private var cancelled = false
+
+    func cancel() {
+        cancelled = true
     }
 
-    private var progress: ((Phase, Result) -> Void)?
-    private var completion: ((Result) -> Void)?
-
-    func run(progress: @escaping (Phase, Result) -> Void,
-             completion: @escaping (Result) -> Void) {
+    func run(progress: @escaping (Live) -> Void,
+             completion: @escaping (Final) -> Void) {
         self.progress = progress
         self.completion = completion
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.execute()
+        // 强引用捕获：让实例存活到 execute() 结束（调用方只持有局部变量）
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.execute()
         }
     }
 
     private func execute() {
-        var r = Result()
-
-        // 1. 延迟（3次平均）
-        notify(.ping, r)
-        var pings: [Double] = []
-        for _ in 0..<3 {
-            let sem = DispatchSemaphore(value: 0)
-            let start = CFAbsoluteTimeGetCurrent()
-            URLSession.shared.dataTask(with: URL(string: "https://speed.cloudflare.com")!) { _, _, _ in
-                let dt = CFAbsoluteTimeGetCurrent() - start
-                if dt < 3 { pings.append(dt * 1000) }
-                sem.signal()
-            }.resume()
-            _ = sem.wait(timeout: .now() + 3)
+        // 1. 选服务器 + 测延迟（对候选各发 HEAD，取响应最快者，再补测 4 次取最小）
+        live.phase = .ping
+        notify()
+        var best: (ep: DownEndpoint, rtt: Double)?
+        for ep in Self.downEndpoints {
+            if cancelled { break }
+            if let ms = probeRTT(ep.probe), best == nil || ms < best!.rtt {
+                best = (ep, ms)
+            }
         }
-        r.ping = pings.isEmpty ? nil : pings.reduce(0, +) / Double(pings.count)
-        notify(.ping, r)
+        guard let chosen = best else {
+            // 全部端点不可达或已被取消：直接结束
+            finish(cancelled: cancelled)
+            return
+        }
+        live.server = chosen.ep.name
+        var rtt = chosen.rtt
+        for _ in 0..<4 {
+            if cancelled { break }
+            if let ms = probeRTT(chosen.ep.probe), ms < rtt { rtt = ms }
+        }
+        live.ping = rtt
+        live.overall = 0.1
+        notify()
 
-        // 2. 下行（10MB）
-        notify(.download, r)
-        let dlSem = DispatchSemaphore(value: 0)
-        let dlStart = CFAbsoluteTimeGetCurrent()
-        URLSession.shared.dataTask(with: URL(string: "https://speed.cloudflare.com/__down?bytes=10000000")!) { data, _, _ in
-            let dlDt = CFAbsoluteTimeGetCurrent() - dlStart
-            if dlDt > 0.1, let size = data?.count, size > 1_000_000 {
-                r.download = Double(size) / 1_000_000.0 / dlDt
-            }
-            dlSem.signal()
-        }.resume()
-        _ = dlSem.wait(timeout: .now() + 15)
-        notify(.download, r)
+        // 2. 下行
+        if !cancelled {
+            live.phase = .download
+            notify()
+            live.download = measureThroughput(download: true, url: chosen.ep.file,
+                                              overallBase: 0.1, overallSpan: 0.45)
+            live.dlLive = nil
+            live.overall = 0.55
+            notify()
+        }
 
-        // 3. 上行（5MB）
-        notify(.upload, r)
-        let ulSem = DispatchSemaphore(value: 0)
-        let ulStart = CFAbsoluteTimeGetCurrent()
-        var req = URLRequest(url: URL(string: "https://speed.cloudflare.com/__up")!)
-        req.httpMethod = "POST"
-        req.httpBody = Data(count: 5_000_000)
-        URLSession.shared.dataTask(with: req) { _, _, _ in
-            let ulDt = CFAbsoluteTimeGetCurrent() - ulStart
-            if ulDt > 0.1 {
-                r.upload = 5.0 / ulDt
-            }
-            ulSem.signal()
-        }.resume()
-        _ = ulSem.wait(timeout: .now() + 15)
-        notify(.upload, r)
+        // 3. 上行
+        if !cancelled {
+            live.phase = .upload
+            notify()
+            live.upload = measureThroughput(download: false, url: Self.uploadURL,
+                                            overallBase: 0.55, overallSpan: 0.44)
+            live.ulLive = nil
+        }
+        finish(cancelled: false)
+    }
 
-        notify(.done, r)
-        DispatchQueue.main.async { [weak self] in
-            self?.completion?(r)
+    /// 收尾：置完成态并在主线程回调（取消时 overall 停在当前进度）
+    private func finish(cancelled wasCancelled: Bool) {
+        live.phase = .done
+        if !wasCancelled { live.overall = 1.0 }
+        notify()
+        DispatchQueue.main.async {
+            let c = self.completion
+            self.progress = nil
+            self.completion = nil
+            c?(Final(cancelled: wasCancelled,
+                     ping: self.live.ping,
+                     server: self.live.server,
+                     download: self.live.download,
+                     upload: self.live.upload))
         }
     }
 
-    private func notify(_ phase: Phase, _ r: Result) {
+    private func notify() {
+        let snapshot = live
         DispatchQueue.main.async { [weak self] in
-            self?.progress?(phase, r)
+            self?.progress?(snapshot)
+        }
+    }
+
+    // MARK: 延迟
+
+    /// HEAD 请求往返耗时（ms）；无响应体，测的是纯网络往返
+    private func probeRTT(_ url: URL) -> Double? {
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 4
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let sem = DispatchSemaphore(value: 0)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        URLSession.shared.dataTask(with: req) { _, response, _ in
+            // 重定向也算可达（腾讯 CDN 302 到就近节点）
+            if let http = response as? HTTPURLResponse, http.statusCode < 500 {
+                sem.signal()
+            } else {
+                sem.signal()
+            }
+        }.resume()
+        guard sem.wait(timeout: .now() + 4.5) == .success else { return nil }
+        return (CFAbsoluteTimeGetCurrent() - t0) * 1000
+    }
+
+    // MARK: 吞吐量（下载/上传共用）
+
+    private func measureThroughput(download: Bool, url: URL,
+                                   overallBase: Double, overallSpan: Double) -> Throughput? {
+        let meter = StreamMeter(download: download, url: url,
+                                streams: download ? Self.dlStreams : Self.ulStreams)
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        let session = URLSession(configuration: config, delegate: meter, delegateQueue: nil)
+        meter.session = session
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        meter.launchStreams()
+        var lastBytes: Int64 = 0
+        var lastT = t0
+        var elapsed = 0.0
+        /// 0.25s 窗口样本，用于算 1s 滑窗峰值
+        var samples: [Double] = []
+        /// TCP 爬坡结束时刻与当时的字节数（丢弃期之后才计入平均）
+        var rampT = 0.0
+        var rampBytes: Int64 = 0
+        while elapsed < Self.phaseDuration {
+            Thread.sleep(forTimeInterval: 0.25)
+            if cancelled { break }
+            let now = CFAbsoluteTimeGetCurrent()
+            elapsed = now - t0
+            let b = meter.totalBytes
+            let inst = Double(b - lastBytes) / max(0.05, now - lastT) / 1_000_000
+            samples.append(inst)
+            if rampT == 0, elapsed >= Self.rampUpSeconds {
+                rampT = elapsed
+                rampBytes = b
+            }
+            lastBytes = b
+            lastT = now
+            if download {
+                live.dlLive = inst
+            } else {
+                live.ulLive = inst
+            }
+            live.overall = min(1.0, overallBase + overallSpan * elapsed / Self.phaseDuration)
+            notify()
+        }
+        meter.stop()
+        session.invalidateAndCancel()
+        // 峰值：任意连续 4 个样本（≈1s）之和的最大值
+        var peak = 0.0
+        if samples.count >= 4 {
+            for i in 0...(samples.count - 4) {
+                let s = samples[i] + samples[i + 1] + samples[i + 2] + samples[i + 3]
+                if s > peak { peak = s }
+            }
+        }
+        // 平均：丢弃 TCP 爬坡段，只统计稳定期
+        let avg: Double
+        if rampT > Self.rampUpSeconds, elapsed - rampT > 2 {
+            avg = Double(meter.totalBytes - rampBytes) / (elapsed - rampT) / 1_000_000
+        } else {
+            avg = Double(meter.totalBytes) / max(0.1, elapsed) / 1_000_000
+        }
+        return meter.totalBytes > 100_000 ? Throughput(avg: avg, peak: peak) : nil
+    }
+}
+
+/// 并发流字节计量器：作为 session delegate 统计已传输字节，流提前结束自动补
+private final class StreamMeter: NSObject, URLSessionDataDelegate {
+    let download: Bool
+    let url: URL
+    let streams: Int
+    var session: URLSession?
+
+    /// 单个上传任务的体积（与零字节样本文件一致）
+    private static let uploadChunkBytes = 10_000_000
+
+    private let lock = NSLock()
+    private var _bytes: Int64 = 0
+    private var running = true
+    /// 每个上传任务已累计发送的字节（taskIdentifier → totalBytesSent）
+    private var sentByTask: [Int: Int64] = [:]
+
+    init(download: Bool, url: URL, streams: Int) {
+        self.download = download
+        self.url = url
+        self.streams = streams
+    }
+
+    var totalBytes: Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return _bytes
+    }
+
+    func launchStreams() {
+        for _ in 0..<streams { launchOne() }
+    }
+
+    private func launchOne() {
+        guard running, let session else { return }
+        if download {
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            session.dataTask(with: req).resume()
+        } else {
+            // 流式上传：needNewBodyStream 提供零字节临时文件，
+            // didSendBodyData 才能拿到逐次增量（uploadTask(from: Data) 只在结束时回调一次）
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            req.setValue(String(Self.uploadChunkBytes), forHTTPHeaderField: "Content-Length")
+            session.uploadTask(withStreamedRequest: req).resume()
+        }
+    }
+
+    /// 零字节上传样本文件（惰性生成在临时目录，进程内共享）
+    private static let zerosFile: String = {
+        let path = NSTemporaryDirectory() + "monitoring-speed-zeros.bin"
+        if !FileManager.default.fileExists(atPath: path) {
+            FileManager.default.createFile(atPath: path, contents: Data(count: uploadChunkBytes))
+        }
+        return path
+    }()
+
+    func stop() {
+        lock.lock(); running = false; lock.unlock()
+    }
+
+    // 上传任务要 body 流时给零字节文件
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    needNewBodyStream completionHandler: @escaping (InputStream?) -> Void) {
+        completionHandler(InputStream(fileAtPath: Self.zerosFile))
+    }
+
+    // 下行：收到多少数据记多少
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock(); _bytes += Int64(data.count); lock.unlock()
+    }
+
+    // 上行：按每个任务的增量累计实际送出的字节
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
+                    totalBytesExpectedToSend: Int64) {
+        lock.lock()
+        let last = sentByTask[task.taskIdentifier] ?? 0
+        sentByTask[task.taskIdentifier] = totalBytesSent
+        _bytes += totalBytesSent - last
+        lock.unlock()
+    }
+
+    // 任一流跑完没报错 → 补一条新流，保证满时长都有流量在跑
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard error == nil, running else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.launchOne()
         }
     }
 }
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     /// (状态项, 对应视图)；顺序即创建顺序
     private var pairs: [(item: NSStatusItem, view: PassthroughView)] = []
     private var timer: DispatchSourceTimer?
@@ -543,6 +1036,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let smc = SMC()
     private var tickCount = 0
     private var cachedDisk: Double?
+    /// 上一轮后台采样是否完成（未完成则跳过本轮）
+    private var updating = false
 
     private var cpuView: StatBlockView!
     private var memView: StatBlockView!
@@ -572,6 +1067,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pairs.forEach { $0.item.isVisible = true }
         }
 
+        // NET 菜单加「流量统计」与「正在联网的进程」
+        if let netMenu = pairs.first(where: { $0.view === netView })?.item.menu {
+            // 流量统计：近 1/2/5/12 小时的收发总量（打开时刷新）
+            let stats = NSMenuItem(title: "流量统计", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for minutes in [60, 120, 300, 720] {
+                let it = NSMenuItem(title: "…", action: nil, keyEquivalent: "")
+                it.isEnabled = false
+                it.tag = minutes
+                sub.addItem(it)
+            }
+            let note = NSMenuItem(title: "息屏与退出期间不统计", action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            sub.addItem(note)
+            stats.submenu = sub
+            netMenu.insertItem(stats, at: 1)
+            trafficMenu = sub
+
+            // 正在联网的进程：打开实时刷新窗口
+            let procs = NSMenuItem(title: "正在联网的进程",
+                                   action: #selector(showProcList(_:)), keyEquivalent: "")
+            procs.target = self
+            netMenu.insertItem(procs, at: 2)
+        }
+
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now(), repeating: Config.interval,
                    leeway: .milliseconds(500))
@@ -591,8 +1111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private var speedTestMenuItem: NSMenuItem?
-    private var speedTestWindow: NSWindow?
+    private var speedTestUI: (window: NSWindow, ping: NSTextField, dl: NSTextField,
+                              ul: NSTextField, bar: NSProgressIndicator, button: NSButton)?
 
     private func makeItem(_ view: PassthroughView, autosave: String,
                           accessibility: String) -> NSStatusItem {
@@ -626,81 +1146,216 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func runSpeedTest(_ sender: NSMenuItem) {
-        if speedTestWindow != nil { return }
+        if let ui = speedTestUI {
+            // 已有窗口：仅重新前置，不再开新测试
+            ui.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
 
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 160),
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 200),
                            styleMask: [.titled, .closable],
                            backing: .buffered, defer: false)
         win.title = "网络测速"
         win.center()
         win.isReleasedWhenClosed = false
+        win.level = .floating
+        win.delegate = self
 
-        let textView = NSTextView(frame: win.contentView!.bounds)
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        textView.autoresizingMask = [.width, .height]
-        textView.textContainerInset = NSSize(width: 12, height: 12)
-        win.contentView?.addSubview(textView)
+        let content = NSView(frame: win.contentView!.bounds)
+        content.autoresizingMask = [.width, .height]
+        win.contentView?.addSubview(content)
 
-        speedTestWindow = win
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .medium)
+        func makeRow(y: CGFloat) -> NSTextField {
+            let f = NSTextField(labelWithString: "—")
+            f.font = font
+            f.frame = NSRect(x: 24, y: y, width: 292, height: 24)
+            f.autoresizingMask = [.width, .minYMargin]
+            content.addSubview(f)
+            return f
+        }
+        let ping = makeRow(y: 150)
+        let dl = makeRow(y: 116)
+        let ul = makeRow(y: 82)
+
+        let bar = NSProgressIndicator(frame: NSRect(x: 24, y: 50, width: 292, height: 20))
+        bar.autoresizingMask = [.width, .minYMargin]
+        bar.minValue = 0
+        bar.maxValue = 1
+        bar.doubleValue = 0
+        content.addSubview(bar)
+
+        let button = NSButton(title: "停止", target: self,
+                              action: #selector(speedTestButtonClicked(_:)))
+        button.bezelStyle = .rounded
+        button.frame = NSRect(x: 120, y: 8, width: 100, height: 32)
+        content.addSubview(button)
+
+        speedTestUI = (win, ping, dl, ul, bar, button)
+        NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
 
-        textView.string = "准备测速...\n"
+        startSpeedTest()
+    }
+
+    /// 当前进行中的测速（测试中按钮显示「停止」，结束后变「再测一次」）
+    private var currentSpeedTest: SpeedTest?
+
+    /// 正在联网的进程：实时刷新窗口（1 秒一帧，数据来自 NetSampler.procRates）
+    private var procListWindow: NSWindow?
+    private var procListTimer: Timer?
+
+    @objc private func showProcList(_ sender: NSMenuItem) {
+        if let win = procListWindow {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let view = ProcListView(frame: NSRect(x: 0, y: 0, width: 380, height: 300))
+        let win = NSWindow(contentRect: view.bounds,
+                           styleMask: [.titled, .closable],
+                           backing: .buffered, defer: false)
+        win.title = "正在联网的进程"
+        win.center()
+        win.isReleasedWhenClosed = false
+        win.level = .floating
+        win.delegate = self
+        win.contentView = view
+        procListWindow = win
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        netSampler.highFrequency = true
+
+        procListTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, let view = self.procListWindow?.contentView as? ProcListView else { return }
+            view.rates = self.netSampler.procRates
+            view.needsDisplay = true
+        }
+    }
+
+    // 窗口关闭时清理（含手动点 ×）
+    private func closeProcList(_ win: NSWindow) {
+        procListTimer?.invalidate()
+        procListTimer = nil
+        procListWindow = nil
+        netSampler.highFrequency = false
+    }
+    /// 流量统计子菜单（挂在 NET 项菜单下）
+    private var trafficMenu: NSMenu?
+
+    private func startSpeedTest() {
+        guard let ui = speedTestUI else { return }
+        ui.button.title = "停止"
+        ui.ping.stringValue = "延迟  测试中..."
+        ui.dl.stringValue = "下行  —"
+        ui.ul.stringValue = "上行  —"
+        ui.bar.doubleValue = 0
 
         let test = SpeedTest()
-        test.run(progress: { [weak textView] phase, result in
-            var lines = ""
-            if let p = result.ping {
-                lines += String(format: "延迟: %.0f ms\n", p)
-            } else if phase == .ping {
-                lines += "延迟: 测试中...\n"
-            }
-            if let d = result.download {
-                lines += String(format: "下行: %.1f MB/s\n", d)
-            } else if phase == .download {
-                lines += "下行: 测试中...\n"
-            }
-            if let u = result.upload {
-                lines += String(format: "上行: %.1f MB/s\n", u)
-            } else if phase == .upload {
-                lines += "上行: 测试中...\n"
-            }
-            textView?.string = lines
-        }, completion: { [weak self, weak win] result in
-            guard let self, let win else { return }
-            var final = ""
-            if let p = result.ping {
-                final += String(format: "延迟: %.0f ms\n", p)
-            } else {
-                final += "延迟: 测试失败\n"
-            }
-            if let d = result.download {
-                final += String(format: "下行: %.1f MB/s\n", d)
-            } else {
-                final += "下行: 测试失败\n"
-            }
-            if let u = result.upload {
-                final += String(format: "上行: %.1f MB/s\n", u)
-            } else {
-                final += "上行: 测试失败\n"
-            }
-            final += "\n测速完成"
-            textView.string = final
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-                if win.isVisible {
-                    win.close()
-                    self.speedTestWindow = nil
-                }
-            }
+        currentSpeedTest = test
+        test.run(progress: { [weak self] l in
+            self?.updateSpeedUI(l)
+        }, completion: { [weak self] f in
+            guard let self else { return }
+            self.currentSpeedTest = nil
+            self.showSpeedFinal(f)
         })
     }
 
-    // 打开菜单时刷新「开机自启动」勾选状态
+    /// 测速中 → 停止；已结束 → 再测一次
+    @objc private func speedTestButtonClicked(_ sender: NSButton) {
+        if let test = currentSpeedTest {
+            test.cancel()
+            sender.isEnabled = false // 等 finish 回调；避免连点
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak sender] in
+                sender?.isEnabled = true
+            }
+        } else {
+            startSpeedTest()
+        }
+    }
+
+    /// 速率显示（单位一律 Mb/s）。入参是 MB/s（字节），×8 转 bit。
+    private static func speedText(_ v: Double?) -> String {
+        guard let v, v > 0 else { return "—" }
+        let mbps = v * 8
+        return mbps < 100 ? String(format: "%.1f Mb/s", mbps) : String(format: "%.0f Mb/s", mbps)
+    }
+
+    private static func finalText(_ t: SpeedTest.Throughput?) -> String {
+        guard let t else { return "测试失败" }
+        return "平均 \(speedText(t.avg)) · 峰值 \(speedText(t.peak))"
+    }
+
+    private func updateSpeedUI(_ l: SpeedTest.Live) {
+        guard let ui = speedTestUI else { return }
+        if let p = l.ping {
+            ui.ping.stringValue = "延迟  \(Int(p)) ms · \(l.server ?? "")"
+        } else {
+            ui.ping.stringValue = "延迟  测试中..."
+        }
+        switch l.phase {
+        case .ping:
+            ui.dl.stringValue = "下行  —"
+            ui.ul.stringValue = "上行  —"
+        case .download:
+            ui.dl.stringValue = "下行  \(Self.speedText(l.dlLive))   测速中"
+            ui.ul.stringValue = "上行  —"
+        case .upload:
+            ui.dl.stringValue = "下行  \(Self.finalText(l.download))"
+            ui.ul.stringValue = "上行  \(Self.speedText(l.ulLive))   测速中"
+        case .done:
+            break
+        }
+        ui.bar.doubleValue = l.overall
+    }
+
+    private func showSpeedFinal(_ f: SpeedTest.Final) {
+        guard let ui = speedTestUI else { return }
+        let skip = f.cancelled ? "已停止" : "测试失败"
+        if let p = f.ping {
+            ui.ping.stringValue = "延迟  \(Int(p)) ms · \(f.server ?? "")"
+        } else {
+            ui.ping.stringValue = "延迟  \(skip)"
+        }
+        ui.dl.stringValue = "下行  \(f.download != nil ? Self.finalText(f.download) : skip)"
+        ui.ul.stringValue = "上行  \(f.upload != nil ? Self.finalText(f.upload) : skip)"
+        ui.bar.doubleValue = f.cancelled ? ui.bar.doubleValue : 1.0
+        ui.button.title = "再测一次"
+    }
+
+    // 窗口关闭（含手动点 ×）后清空引用，否则后续点击会被旧引用挡住
+    func windowWillClose(_ notification: Notification) {
+        if let win = notification.object as? NSWindow {
+            if win === speedTestUI?.window {
+                speedTestUI = nil
+            } else if win === procListWindow {
+                closeProcList(win)
+            }
+        }
+    }
+
+    // 打开菜单时刷新「开机自启动」勾选状态与流量统计
     func menuWillOpen(_ menu: NSMenu) {
         menu.items.first { $0.action == #selector(toggleLaunchAtLogin(_:)) }?
             .state = SMAppService.mainApp.status == .enabled ? .on : .off
+        if menu === pairs.first(where: { $0.view === netView })?.item.menu, let sub = trafficMenu {
+            for item in sub.items where item.tag > 0 {
+                let t = netSampler.trafficTotals(minutes: item.tag)
+                item.title = Self.trafficLine(minutes: item.tag, rx: t.rx, tx: t.tx)
+            }
+        }
+    }
+
+    /// 流量统计行：近 n 小时 ↓下行 ↑上行（GB）
+    private static func trafficLine(minutes: Int, rx: UInt64, tx: UInt64) -> String {
+        func gb(_ b: UInt64) -> String {
+            let v = Double(b) / 1_000_000_000
+            return v >= 0.1 ? String(format: "%.2f", v) : String(format: "%.3f", v)
+        }
+        let hours = minutes / 60
+        return "近 \(hours) 小时   ↓ \(gb(rx)) GB   ↑ \(gb(tx)) GB   共 \(gb(rx &+ tx)) GB"
     }
 
     @objc private func toggleLaunchAtLogin(_ sender: NSMenuItem) {
@@ -725,18 +1380,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func update() {
         // 全部块都被拖出菜单栏时不采样
         guard pairs.contains(where: { $0.item.isVisible }) else { return }
-        cpuView.set(value: pctString(cpuSampler.sample()))
-        memView.set(value: pctString(sampleMemory()))
-        if tickCount % Config.diskEvery == 0 { cachedDisk = sampleDisk() }
-        ssdView.set(value: pctString(cachedDisk))
-        senView.set(value: tempString(smc?.readCPUTemperature()))
-        let net = netSampler.sample()
-        netView.set(up: "↑" + speedString(net?.tx), down: "↓" + speedString(net?.rx))
-        tickCount += 1
-        // 宽度随内容自适应
-        for (item, view) in pairs {
-            let w = view.desiredWidth
-            if abs(item.length - w) > 0.5 { item.length = w }
+        // nettop 快照约 25ms，放后台队列；上轮未完成则跳过本轮
+        guard !updating else { return }
+        updating = true
+        let needDisk = tickCount % Config.diskEvery == 0
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let cpu = self.cpuSampler.sample()
+            let mem = sampleMemory()
+            if needDisk { self.cachedDisk = sampleDisk() }
+            let disk = self.cachedDisk
+            let temp = self.smc?.readCPUTemperature()
+            let net = self.netSampler.sample()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.updating = false
+                self.cpuView.set(value: pctString(cpu))
+                self.memView.set(value: pctString(mem))
+                self.ssdView.set(value: pctString(disk))
+                self.senView.set(value: tempString(temp))
+                self.netView.set(up: "↑" + speedString(net?.tx), down: "↓" + speedString(net?.rx))
+                self.tickCount += 1
+                // 宽度随内容自适应
+                for (item, view) in self.pairs {
+                    let w = view.desiredWidth
+                    if abs(item.length - w) > 0.5 { item.length = w }
+                }
+            }
         }
     }
 }
