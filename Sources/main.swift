@@ -499,12 +499,17 @@ func tempString(_ v: Double?) -> String {
     return "\(Int(v.rounded()))°C"
 }
 
-/// 网速显示（小 b：bit/s，单位一律 Mb/s）。入参是字节/秒，×8÷1e6 转 Mb/s。
+/// MB/s 数值格式：<10 两位小数，<100 一位小数，≥100 取整（小流量不至于显示成 0）
+func mbPerSecText(_ mbps: Double) -> String {
+    if mbps < 10 { return String(format: "%.2f", mbps) }
+    if mbps < 100 { return String(format: "%.1f", mbps) }
+    return String(format: "%.0f", mbps)
+}
+
+/// 网速显示（单位一律 MB/s，字节/秒）。入参是字节/秒，÷1e6 转 MB/s。
 func speedString(_ bps: Double?) -> String {
-    guard let bps else { return "-- Mb/s" }
-    // <100 一位小数，≥100 取整，保证宽度上界
-    let mbps = max(0, bps) * 8 / 1_000_000.0
-    return mbps < 100 ? String(format: "%.1f Mb/s", mbps) : String(format: "%.0f Mb/s", mbps)
+    guard let bps else { return "-- MB/s" }
+    return mbPerSecText(max(0, bps) / 1_000_000.0) + " MB/s"
 }
 
 // MARK: - 菜单栏块视图
@@ -624,12 +629,12 @@ final class ProcListView: NSView {
         let rows = rates.count
         var y = bounds.height - rowH - 4
         draw("进程", at: padX, y: y + 4, width: nameW, align: .left, attrs: headerAttrs)
-        draw("下行 Mb/s", at: dlX, y: y + 4, width: 80, align: .right, attrs: headerAttrs)
-        draw("上行 Mb/s", at: ulX, y: y + 4, width: 75, align: .right, attrs: headerAttrs)
+        draw("下行 MB/s", at: dlX, y: y + 4, width: 80, align: .right, attrs: headerAttrs)
+        draw("上行 MB/s", at: ulX, y: y + 4, width: 75, align: .right, attrs: headerAttrs)
         y -= 6
 
-        func mb(_ v: Double) -> String {
-            v >= 100 ? String(format: "%.0f", v) : String(format: "%.1f", v)
+        func mb(_ bytesPerSec: Double) -> String {
+            mbPerSecText(bytesPerSec / 1_000_000)
         }
 
         if rows == 0 {
@@ -641,8 +646,8 @@ final class ProcListView: NSView {
             y -= rowH
             if y < 0 { break }
             draw(r.name, at: padX, y: y, width: nameW, align: .left, attrs: rowAttrs)
-            draw(mb(r.rx * 8 / 1_000_000), at: dlX, y: y, width: 80, align: .right, attrs: rowAttrs)
-            draw(mb(r.tx * 8 / 1_000_000), at: ulX, y: y, width: 75, align: .right, attrs: rowAttrs)
+            draw(mb(r.rx), at: dlX, y: y, width: 80, align: .right, attrs: rowAttrs)
+            draw(mb(r.tx), at: ulX, y: y, width: 75, align: .right, attrs: rowAttrs)
         }
         // 底部总计
         let totalRx = rates.reduce(0) { $0 + $1.rx }
@@ -655,20 +660,20 @@ final class ProcListView: NSView {
         sep.lineWidth = 0.5
         sep.stroke()
         draw("合计 \(rates.count) 个进程", at: padX, y: y - 12, width: nameW, align: .left, attrs: headerAttrs)
-        draw(mb(totalRx * 8 / 1_000_000), at: dlX, y: y - 12, width: 80, align: .right, attrs: headerAttrs)
-        draw(mb(totalTx * 8 / 1_000_000), at: ulX, y: y - 12, width: 75, align: .right, attrs: headerAttrs)
+        draw(mb(totalRx), at: dlX, y: y - 12, width: 80, align: .right, attrs: headerAttrs)
+        draw(mb(totalTx), at: ulX, y: y - 12, width: 75, align: .right, attrs: headerAttrs)
     }
 }
 
 /// 上行/下行两行网速块
-final class NetBlockView: PassthroughView {    private var up = "↑-- Mb/s"
-    private var down = "↓-- Mb/s"
+final class NetBlockView: PassthroughView {    private var up = "↑-- MB/s"
+    private var down = "↓-- MB/s"
     let blockWidth: CGFloat
 
     init() {
-        // speedString 最宽输出是 "99.9 Mb/s"，按此定宽
-        blockWidth = ceil(max(UI.measure("↓99.9 Mb/s", UI.netFont),
-                              UI.measure("↓999 Mb/s", UI.netFont))) + UI.hPad * 2
+        // speedString 最宽输出是 "9.99 MB/s" / "999 MB/s"（等宽数字，位数相同），按此定宽
+        blockWidth = ceil(max(UI.measure("↓9.99 MB/s", UI.netFont),
+                              UI.measure("↓999 MB/s", UI.netFont))) + UI.hPad * 2
         super.init(frame: NSRect(x: 0, y: 0, width: blockWidth,
                                  height: NSStatusBar.system.thickness))
     }
@@ -1276,11 +1281,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
-    /// 速率显示（单位一律 Mb/s）。入参是 MB/s（字节），×8 转 bit。
-    private static func speedText(_ v: Double?) -> String {
-        guard let v, v > 0 else { return "—" }
-        let mbps = v * 8
-        return mbps < 100 ? String(format: "%.1f Mb/s", mbps) : String(format: "%.0f Mb/s", mbps)
+    /// 速率显示（单位一律 MB/s）。入参是字节/秒，÷1e6 转 MB/s。
+    private static func speedText(_ bytesPerSec: Double?) -> String {
+        guard let bytesPerSec, bytesPerSec > 0 else { return "—" }
+        return mbPerSecText(bytesPerSec / 1_000_000) + " MB/s"
     }
 
     private static func finalText(_ t: SpeedTest.Throughput?) -> String {
